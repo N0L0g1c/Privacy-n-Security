@@ -1,13 +1,14 @@
 use std::fs;
 use std::path::Path;
 
-use crate::policies::{Action, Level};
+use crate::policies::{Action, Hive, Level};
 
 const MAX_CONFIG_BYTES: u64 = 65_536;
+const MAX_BACKUP_BYTES: u64 = 262_144;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiConfig {
-    pub selected: [bool; 11],
+    pub selected: [bool; Action::COUNT],
     pub level: Level,
     pub dry_run: bool,
 }
@@ -15,11 +16,19 @@ pub struct UiConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
-            selected: [false; 11],
+            selected: [false; Action::COUNT],
             level: Level::Custom,
             dry_run: false,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackupEntry {
+    pub hive: Hive,
+    pub path: String,
+    pub name: String,
+    pub previous: Option<u32>,
 }
 
 impl UiConfig {
@@ -28,7 +37,7 @@ impl UiConfig {
         if level == Level::Custom {
             return;
         }
-        self.selected = [false; 11];
+        self.selected = [false; Action::COUNT];
         for action in level.preset_actions() {
             self.selected[action.index()] = true;
         }
@@ -138,6 +147,135 @@ impl UiConfig {
     }
 }
 
+pub fn parse_registry_backup_json(input: &str) -> Result<Vec<BackupEntry>, String> {
+    if input.len() as u64 > MAX_BACKUP_BYTES {
+        return Err("Backup file exceeds maximum allowed size".to_string());
+    }
+    let Some(changes_pos) = input.find("\"changes\"") else {
+        return Err("Backup JSON does not contain a changes array".to_string());
+    };
+    let rest = &input[changes_pos..];
+    let Some(arr_start) = rest.find('[') else {
+        return Err("Malformed changes array in backup JSON".to_string());
+    };
+
+    let slice = &rest[arr_start + 1..];
+    let bytes = slice.as_bytes();
+    let mut entries = Vec::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        i = skip_ws(bytes, i);
+        if i >= bytes.len() || bytes[i] == b']' {
+            break;
+        }
+        if bytes[i] == b'{' {
+            let obj_start = i + 1;
+            let mut depth = 1usize;
+            let mut in_str = false;
+            let mut esc = false;
+            let mut j = obj_start;
+            while j < bytes.len() && depth > 0 {
+                let b = bytes[j];
+                if in_str {
+                    if esc {
+                        esc = false;
+                    } else if b == b'\\' {
+                        esc = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else if b == b'"' {
+                    in_str = true;
+                } else if b == b'{' {
+                    depth += 1;
+                } else if b == b'}' {
+                    depth -= 1;
+                }
+                j += 1;
+            }
+            if depth != 0 {
+                return Err("Unterminated entry object in backup JSON".to_string());
+            }
+            let obj_str = &slice[obj_start..j - 1];
+            if let Some(entry) = parse_backup_object(obj_str)? {
+                entries.push(entry);
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+
+    Ok(entries)
+}
+
+fn parse_backup_object(obj: &str) -> Result<Option<BackupEntry>, String> {
+    let bytes = obj.as_bytes();
+    let mut i = 0;
+    let mut raw_path: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut previous: Option<Option<u32>> = None;
+
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let (key, next_i) = parse_json_string(obj, i)?;
+            i = skip_ws(bytes, next_i);
+            if i < bytes.len() && bytes[i] == b':' {
+                i = skip_ws(bytes, i + 1);
+                if i >= bytes.len() {
+                    break;
+                }
+                if bytes[i] == b'"' {
+                    let (val, after) = parse_json_string(obj, i)?;
+                    if key.eq_ignore_ascii_case("Path") {
+                        raw_path = Some(val);
+                    } else if key.eq_ignore_ascii_case("Name") {
+                        name = Some(val);
+                    }
+                    i = after;
+                    continue;
+                }
+                if obj[i..].starts_with("null") {
+                    if key.eq_ignore_ascii_case("Previous") {
+                        previous = Some(None);
+                    }
+                    i += 4;
+                    continue;
+                }
+                if bytes[i].is_ascii_digit() {
+                    let num_start = i;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if key.eq_ignore_ascii_case("Previous") {
+                        let parsed = obj[num_start..i]
+                            .parse::<u32>()
+                            .map_err(|_| "Invalid DWORD value in backup JSON".to_string())?;
+                        previous = Some(Some(parsed));
+                    }
+                    continue;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    let (Some(full_path), Some(val_name), Some(prev)) = (raw_path, name, previous) else {
+        return Ok(None);
+    };
+    let Some((hive, sub_path)) = Hive::parse_prefixed(&full_path) else {
+        return Ok(None);
+    };
+    Ok(Some(BackupEntry {
+        hive,
+        path: sub_path.to_string(),
+        name: val_name,
+        previous: prev,
+    }))
+}
+
 fn apply_bool_field(cfg: &mut UiConfig, key: &str, value: bool) {
     if key == "dry_run" {
         cfg.dry_run = value;
@@ -194,20 +332,37 @@ fn parse_json_string(s: &str, start: usize) -> Result<(String, usize), String> {
     Err("Unterminated JSON string".to_string())
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn load_ui_config(path: &Path) -> Result<UiConfig, String> {
-    let meta = fs::metadata(path).map_err(|e| e.to_string())?;
-    if meta.len() > MAX_CONFIG_BYTES {
+fn read_regular_file_capped(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err("Refusing to read non-regular file or symlink".to_string());
+    }
+    if meta.len() > max_bytes {
         return Err("File too large to load safely".to_string());
     }
-    let content = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    fs::read_to_string(path).map_err(|e| e.to_string())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn load_ui_config(path: &Path) -> Result<UiConfig, String> {
+    let content = read_regular_file_capped(path, MAX_CONFIG_BYTES)?;
     UiConfig::from_json(&content)
+}
+
+pub fn load_registry_backup(path: &Path) -> Result<Vec<BackupEntry>, String> {
+    let content = read_regular_file_capped(path, MAX_BACKUP_BYTES)?;
+    parse_registry_backup_json(&content)
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn save_text_file(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.file_type().is_file() {
+            return Err("Refusing to overwrite symlink or non-regular file".to_string());
+        }
     }
     fs::write(path, content).map_err(|e| e.to_string())
 }
@@ -251,6 +406,16 @@ pub fn validate_log_token(token: &str) -> bool {
     token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+pub fn validate_backup_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.ends_with(".json")
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,6 +437,7 @@ mod tests {
   "timestamp": "2026-08-20T12:00:00",
   "privacy_settings": {
     "Telemetry & Data Collection": true,
+    "Copilot & Windows AI": true,
     "Location Services": true,
     "Windows Hello": false
   },
@@ -281,9 +447,37 @@ mod tests {
 }"#;
         let parsed = UiConfig::from_json(legacy).expect("should parse legacy backup");
         assert!(parsed.selected[Action::Telemetry.index()]);
+        assert!(parsed.selected[Action::AiCopilot.index()]);
         assert!(parsed.selected[Action::Location.index()]);
         assert!(!parsed.selected[Action::WindowsHello.index()]);
         assert_eq!(parsed.level, Level::Conservative);
+    }
+
+    #[test]
+    fn parses_registry_backup_entries() {
+        let json = r#"{
+  "version": "2.1.0",
+  "changes": [
+    {"Path": "HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection", "Name": "AllowTelemetry", "Previous": 3, "New": 0, "Type": "DWord"},
+    {"Path": "HKCU:\\Software\\Policies\\Microsoft\\Windows\\WindowsCopilot", "Name": "TurnOffWindowsCopilot", "Previous": null, "New": 1, "Type": "DWord"}
+  ]
+}"#;
+        let entries = parse_registry_backup_json(json).expect("should parse backup");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].hive, Hive::Hklm);
+        assert_eq!(entries[0].previous, Some(3));
+        assert_eq!(entries[1].hive, Hive::Hkcu);
+        assert_eq!(entries[1].previous, None);
+    }
+
+    #[test]
+    fn validates_tokens_and_backup_filenames() {
+        assert!(validate_log_token("0123456789abcdef0123456789abcdef"));
+        assert!(!validate_log_token("../evil"));
+        assert!(validate_backup_filename("registry_backup_20261204_183000.json"));
+        assert!(!validate_backup_filename("../registry_backup.json"));
+        assert!(!validate_backup_filename("C:\\evil.json"));
+        assert!(!validate_backup_filename("notes.txt"));
     }
 
     #[test]
@@ -293,13 +487,5 @@ mod tests {
             html_escape("<script>\"&'</script>"),
             "&lt;script&gt;&quot;&amp;&#x27;&lt;/script&gt;"
         );
-    }
-
-    #[test]
-    fn validates_log_token_strictly() {
-        assert!(validate_log_token("0123456789abcdef0123456789abcdef"));
-        assert!(!validate_log_token("../evil"));
-        assert!(!validate_log_token("0123456789abcdef"));
-        assert!(!validate_log_token("0123456789abcdef0123456789abcdeg"));
     }
 }

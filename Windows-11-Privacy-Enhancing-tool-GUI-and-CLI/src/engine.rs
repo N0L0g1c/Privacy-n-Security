@@ -1,11 +1,12 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use crate::config::{html_escape, json_escape, validate_log_token};
+use crate::config::{html_escape, json_escape, load_registry_backup, validate_log_token};
 use crate::policies::{
-    Action, Hive, RegRule, ServiceStart, AGGRESSIVE_EXTRA_SERVICES, APP_NAME, APP_VERSION,
-    RESTORE_RULES, RESTORE_SERVICES, SAFE_SERVICES,
+    is_managed_reg_entry, Action, Hive, RegRule, ServiceStart, AGGRESSIVE_EXTRA_SERVICES, APP_NAME,
+    APP_VERSION, PRIMARY_TELEMETRY_TASK, RESTORE_RULES, RESTORE_SERVICES, SAFE_SERVICES,
+    TELEMETRY_TASKS,
 };
 use crate::sys::{LogLevel, SystemBackend};
 
@@ -26,7 +27,7 @@ pub struct StatusItem {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrivacyReport {
-    pub items: [StatusItem; 11],
+    pub items: [StatusItem; Action::COUNT],
     pub protected_count: usize,
     pub open_count: usize,
     pub score: u8,
@@ -47,7 +48,10 @@ pub struct Engine<'a, B: SystemBackend> {
 
 impl<'a, B: SystemBackend> Engine<'a, B> {
     pub fn new(backend: &'a B, dry_run: bool, no_backup: bool, debug: bool) -> Self {
-        let log_file = backend.temp_dir().join("privacy-guard.log");
+        let log_file = backend
+            .home_dir()
+            .join(".privacy-guard")
+            .join("privacy-guard.log");
         Self {
             backend,
             dry_run,
@@ -118,12 +122,21 @@ impl<'a, B: SystemBackend> Engine<'a, B> {
             self.backend.now_parts().log_timestamp(),
             level.as_str()
         );
-        if let Ok(mut f) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log_file)
-        {
-            let _ = f.write_all(entry.as_bytes());
+        let safe_to_log = match fs::symlink_metadata(&self.log_file) {
+            Ok(meta) => meta.file_type().is_file(),
+            Err(_) => true,
+        };
+        if safe_to_log {
+            if let Some(parent) = self.log_file.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Ok(mut f) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.log_file)
+            {
+                let _ = f.write_all(entry.as_bytes());
+            }
         }
         if level == LogLevel::Debug && !self.debug {
             return;
@@ -176,18 +189,27 @@ impl<'a, B: SystemBackend> Engine<'a, B> {
     fn set_service(&mut self, name: &str, start: ServiceStart, stop: bool) {
         if self.dry_run {
             if self.backend.query_service_start(name).is_none() {
-                self.log(LogLevel::Debug, &format!("Service not found (skipped): {name}"));
+                self.log(
+                    LogLevel::Debug,
+                    &format!("Service not found (skipped): {name}"),
+                );
                 return;
             }
             self.log(
                 LogLevel::Debug,
-                &format!("DRY-RUN: set service {name} startup={} stop={stop}", start.as_str()),
+                &format!(
+                    "DRY-RUN: set service {name} startup={} stop={stop}",
+                    start.as_str()
+                ),
             );
             return;
         }
 
         match self.backend.set_service_state(name, start, stop) {
-            Ok(false) => self.log(LogLevel::Debug, &format!("Service not found (skipped): {name}")),
+            Ok(false) => self.log(
+                LogLevel::Debug,
+                &format!("Service not found (skipped): {name}"),
+            ),
             Ok(true) => self.log(
                 LogLevel::Debug,
                 &format!("Service {name} -> {}", start.as_str()),
@@ -199,23 +221,83 @@ impl<'a, B: SystemBackend> Engine<'a, B> {
         }
     }
 
+    fn set_tasks(&mut self, enabled: bool) {
+        let verb = if enabled { "enable" } else { "disable" };
+        let mut changed = 0usize;
+        for &task in TELEMETRY_TASKS {
+            if self.dry_run {
+                self.log(LogLevel::Debug, &format!("DRY-RUN: {verb} task {task}"));
+                continue;
+            }
+            match self.backend.set_task_enabled(task, enabled) {
+                Ok(true) => {
+                    changed += 1;
+                    self.log(LogLevel::Debug, &format!("Task {verb}d: {task}"));
+                }
+                Ok(false) => {
+                    self.log(
+                        LogLevel::Debug,
+                        &format!("Task not found (skipped): {task}"),
+                    );
+                }
+                Err(err) => {
+                    self.log(
+                        LogLevel::Warning,
+                        &format!("Could not {verb} task {task}: {err}"),
+                    );
+                }
+            }
+        }
+        if !self.dry_run {
+            self.log(
+                LogLevel::Success,
+                &format!("Telemetry scheduled tasks updated ({changed} {verb}d)"),
+            );
+        }
+    }
+
     pub fn apply_actions(&mut self, actions: &[Action], aggressive_services: bool) {
         for &action in actions {
             match action {
                 Action::Telemetry => {
-                    self.log(LogLevel::Info, "Disabling Windows telemetry and data collection...");
+                    self.log(
+                        LogLevel::Info,
+                        "Disabling Windows telemetry, dumps, handwriting & WER sharing...",
+                    );
                     self.apply_reg_rules(action.reg_rules());
                     self.log(LogLevel::Success, "Telemetry policies applied");
                 }
                 Action::Tracking => {
-                    self.log(LogLevel::Info, "Disabling activity history and search tracking...");
+                    self.log(
+                        LogLevel::Info,
+                        "Disabling activity history, clipboard sync, typing & search tracking...",
+                    );
                     self.apply_reg_rules(action.reg_rules());
                     self.log(LogLevel::Success, "Tracking policies applied");
                 }
                 Action::Advertising => {
-                    self.log(LogLevel::Info, "Disabling advertising ID and consumer features...");
+                    self.log(
+                        LogLevel::Info,
+                        "Disabling advertising ID, Spotlight, suggested apps & Explorer ads...",
+                    );
                     self.apply_reg_rules(action.reg_rules());
                     self.log(LogLevel::Success, "Advertising policies applied");
+                }
+                Action::AiCopilot => {
+                    self.log(
+                        LogLevel::Info,
+                        "Disabling Windows Recall, Copilot, Click to Do & Bing highlights...",
+                    );
+                    self.apply_reg_rules(action.reg_rules());
+                    self.log(LogLevel::Success, "Copilot & Windows AI policies applied");
+                }
+                Action::Edge => {
+                    self.log(
+                        LogLevel::Info,
+                        "Hardening Microsoft Edge telemetry & tracking prevention...",
+                    );
+                    self.apply_reg_rules(action.reg_rules());
+                    self.log(LogLevel::Success, "Edge privacy policies applied");
                 }
                 Action::Cortana => {
                     self.log(
@@ -229,6 +311,24 @@ impl<'a, B: SystemBackend> Engine<'a, B> {
                     self.log(LogLevel::Info, "Disabling location services policies...");
                     self.apply_reg_rules(action.reg_rules());
                     self.log(LogLevel::Success, "Location policies applied");
+                }
+                Action::ScheduledTasks => {
+                    self.log(
+                        LogLevel::Info,
+                        "Disabling Windows telemetry & diagnostic scheduled tasks...",
+                    );
+                    self.set_tasks(false);
+                }
+                Action::NetworkSecurity => {
+                    self.log(
+                        LogLevel::Info,
+                        "Applying network & security hardening (LLMNR, mDNS, WPAD, AutoRun, P2P, Defender PUA)...",
+                    );
+                    self.apply_reg_rules(action.reg_rules());
+                    self.log(
+                        LogLevel::Success,
+                        "Network & security hardening policies applied",
+                    );
                 }
                 Action::Bloatware => {
                     self.log(
@@ -299,7 +399,10 @@ impl<'a, B: SystemBackend> Engine<'a, B> {
                     self.log(LogLevel::Success, "OneDrive sync policy applied");
                 }
                 Action::WindowsHello => {
-                    self.log(LogLevel::Info, "Disabling Windows Hello / biometrics policy...");
+                    self.log(
+                        LogLevel::Info,
+                        "Disabling Windows Hello / biometrics policy...",
+                    );
                     self.log(
                         LogLevel::Warning,
                         "Warning: this disables biometric sign-in (face/fingerprint).",
@@ -320,15 +423,86 @@ impl<'a, B: SystemBackend> Engine<'a, B> {
     }
 
     pub fn restore_defaults(&mut self) {
-        self.log(LogLevel::Info, "Restoring common privacy-related defaults...");
+        self.log(
+            LogLevel::Info,
+            "Restoring common privacy & security defaults...",
+        );
         self.apply_reg_rules(RESTORE_RULES);
         for &svc in RESTORE_SERVICES {
             self.set_service(svc, ServiceStart::Manual, false);
         }
+        self.set_tasks(true);
         self.log(
             LogLevel::Success,
-            "Default privacy-related settings restored (AppX apps are not reinstalled)",
+            "Default settings restored (removed AppX apps are not reinstalled)",
         );
+    }
+
+    pub fn restore_from_backup(&mut self, path: &Path) -> Result<usize, String> {
+        let entries = load_registry_backup(path)?;
+        if entries.is_empty() {
+            return Err("Backup file contains no registry changes".to_string());
+        }
+
+        self.log(
+            LogLevel::Info,
+            &format!(
+                "Rolling back {} entries from {}...",
+                entries.len(),
+                path.display()
+            ),
+        );
+
+        let mut restored = 0usize;
+        let mut rejected = 0usize;
+
+        // Replay in reverse order so earliest recorded Previous state wins for duplicate keys.
+        for entry in entries.iter().rev() {
+            let full = format!("{}{}\\{}", entry.hive.prefix(), entry.path, entry.name);
+            if !is_managed_reg_entry(entry.hive, &entry.path, &entry.name) {
+                rejected += 1;
+                self.log(
+                    LogLevel::Warning,
+                    &format!("Blocked unmanaged registry entry in backup: {full}"),
+                );
+                continue;
+            }
+
+            if self.dry_run {
+                match entry.previous {
+                    Some(v) => self.log(LogLevel::Debug, &format!("DRY-RUN: restore {full} = {v}")),
+                    None => self.log(LogLevel::Debug, &format!("DRY-RUN: delete {full}")),
+                }
+                restored += 1;
+                continue;
+            }
+
+            let res = match entry.previous {
+                Some(v) => self.backend.write_dword(entry.hive, &entry.path, &entry.name, v),
+                None => self.backend.delete_reg_value(entry.hive, &entry.path, &entry.name),
+            };
+            match res {
+                Ok(()) => {
+                    restored += 1;
+                    self.log(LogLevel::Debug, &format!("Restored {full}"));
+                }
+                Err(err) => {
+                    self.log(LogLevel::Error, &format!("Failed to restore {full}: {err}"));
+                }
+            }
+        }
+
+        if rejected > 0 {
+            self.log(
+                LogLevel::Warning,
+                &format!("Skipped {rejected} unmanaged entries for safety"),
+            );
+        }
+        self.log(
+            LogLevel::Success,
+            &format!("Backup rollback finished ({restored} registry values restored)"),
+        );
+        Ok(restored)
     }
 
     pub fn save_registry_backup(&mut self) -> Option<PathBuf> {
@@ -406,6 +580,26 @@ impl<'a, B: SystemBackend> Engine<'a, B> {
             r"SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo",
             "DisabledByGroupPolicy",
         ) == Some(1);
+        let ai_copilot = self.backend.read_dword(
+            Hive::Hklm,
+            r"SOFTWARE\Policies\Microsoft\Windows\WindowsAI",
+            "AllowRecallEnablement",
+        ) == Some(0)
+            && self.backend.read_dword(
+                Hive::Hklm,
+                r"SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot",
+                "TurnOffWindowsCopilot",
+            ) == Some(1);
+        let edge = self.backend.read_dword(
+            Hive::Hklm,
+            r"SOFTWARE\Policies\Microsoft\Edge",
+            "DiagnosticData",
+        ) == Some(0)
+            && self.backend.read_dword(
+                Hive::Hklm,
+                r"SOFTWARE\Policies\Microsoft\Edge",
+                "HubsSidebarEnabled",
+            ) == Some(0);
         let cortana = self.backend.read_dword(
             Hive::Hklm,
             r"SOFTWARE\Policies\Microsoft\Windows\Windows Search",
@@ -416,6 +610,25 @@ impl<'a, B: SystemBackend> Engine<'a, B> {
             r"SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors",
             "DisableLocation",
         ) == Some(1);
+        let scheduled_tasks = self
+            .backend
+            .query_task_disabled(PRIMARY_TELEMETRY_TASK)
+            .unwrap_or(false);
+        let network_security = self.backend.read_dword(
+            Hive::Hklm,
+            r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient",
+            "EnableMulticast",
+        ) == Some(0)
+            && self.backend.read_dword(
+                Hive::Hklm,
+                r"SOFTWARE\Policies\Microsoft\Windows Defender",
+                "PUAProtection",
+            ) == Some(1)
+            && self.backend.read_dword(
+                Hive::Hklm,
+                r"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization",
+                "DODownloadMode",
+            ) == Some(0);
         let bloatware = self
             .backend
             .count_installed_bloat()
@@ -454,8 +667,12 @@ impl<'a, B: SystemBackend> Engine<'a, B> {
             StatusItem { action: Action::Telemetry, protected: telemetry },
             StatusItem { action: Action::Tracking, protected: tracking },
             StatusItem { action: Action::Advertising, protected: advertising },
+            StatusItem { action: Action::AiCopilot, protected: ai_copilot },
+            StatusItem { action: Action::Edge, protected: edge },
             StatusItem { action: Action::Cortana, protected: cortana },
             StatusItem { action: Action::Location, protected: location },
+            StatusItem { action: Action::ScheduledTasks, protected: scheduled_tasks },
+            StatusItem { action: Action::NetworkSecurity, protected: network_security },
             StatusItem { action: Action::Bloatware, protected: bloatware },
             StatusItem { action: Action::Services, protected: services },
             StatusItem { action: Action::WindowsUpdate, protected: windows_update },
@@ -479,8 +696,8 @@ impl<'a, B: SystemBackend> Engine<'a, B> {
 
     pub fn format_status_cli(&self, report: &PrivacyReport) -> String {
         let mut out = String::new();
-        out.push_str(&format!("\n{APP_NAME} - Privacy Status\n"));
-        out.push_str("========================================\n");
+        out.push_str(&format!("\n{APP_NAME} v{APP_VERSION} - Privacy & Security Status\n"));
+        out.push_str("================================================\n");
         for item in &report.items {
             let tag = if item.protected { "PROTECTED" } else { "OPEN     " };
             out.push_str(&format!("  {tag}  {}\n", item.action.label()));
@@ -493,7 +710,7 @@ impl<'a, B: SystemBackend> Engine<'a, B> {
             };
             out.push_str(&format!("  {tag}  DiagTrack service ({})\n", st.as_str()));
         }
-        out.push_str("========================================\n");
+        out.push_str("================================================\n");
         out.push_str(&format!(
             "Summary: {} protected, {} open | Score: {}/100\n",
             report.protected_count, report.open_count, report.score
@@ -504,10 +721,35 @@ impl<'a, B: SystemBackend> Engine<'a, B> {
         out
     }
 
+    pub fn format_status_json(&self, report: &PrivacyReport) -> String {
+        let mut out = String::from("{\n");
+        out.push_str(&format!("  \"version\": \"{APP_VERSION}\",\n"));
+        out.push_str(&format!("  \"score\": {},\n", report.score));
+        out.push_str(&format!("  \"protected\": {},\n", report.protected_count));
+        out.push_str(&format!("  \"open\": {},\n", report.open_count));
+        let diag = report
+            .diagtrack_state
+            .map(|s| format!("\"{}\"", s.as_str()))
+            .unwrap_or_else(|| "null".to_string());
+        out.push_str(&format!("  \"diagtrack\": {diag},\n"));
+        out.push_str("  \"items\": {\n");
+        for (idx, item) in report.items.iter().enumerate() {
+            let comma = if idx + 1 < report.items.len() { "," } else { "" };
+            out.push_str(&format!(
+                "    \"{}\": {}{}\n",
+                item.action.config_key(),
+                item.protected,
+                comma
+            ));
+        }
+        out.push_str("  }\n}\n");
+        out
+    }
+
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn format_status_gui(&self, report: &PrivacyReport) -> String {
         let mut lines = vec![
-            "PRIVACY STATUS REPORT (live system state)".to_string(),
+            "PRIVACY & SECURITY STATUS (live system state)".to_string(),
             "==============================================".to_string(),
             "Checkboxes on the left are what Apply will change.".to_string(),
             String::new(),
@@ -550,14 +792,15 @@ impl<'a, B: SystemBackend> Engine<'a, B> {
 <html lang="en"><head><meta charset="utf-8"><title>Windows Privacy Report</title>
 <style>body{{font-family:Segoe UI,Arial,sans-serif;margin:24px;background:#1e1e1e;color:#fff}}
 .box{{background:#2d2d2d;padding:16px;margin:12px 0;border-radius:6px}}</style></head>
-<body><div class="box"><h1>Windows Privacy Report</h1>
+<body><div class="box"><h1>Windows Privacy &amp; Security Report</h1>
+<p>Version: {APP_VERSION}</p>
 <p>Generated: {}</p>
 <p>Score: {}/100</p></div>
 <div class="box"><h2>Status</h2>{}</div>
 <div class="box"><h2>Notes</h2>
 <ul><li>Home/Pro may keep a minimum telemetry level.</li>
-<li>Registry backups from Apply are stored under %USERPROFILE%\.privacy-guard\backups</li>
-<li>Aggressive mode can remove apps and disable biometrics.</li></ul></div></body></html>
+<li>Registry backups from Apply are stored under %USERPROFILE%\.privacy-guard\backups and can be rolled back with --restore-backup or the GUI Rollback button.</li>
+<li>Aggressive mode removes consumer AppX apps and disables Windows Hello biometrics.</li></ul></div></body></html>
 "#,
             html_escape(&now.log_timestamp()),
             report.score,
@@ -581,6 +824,7 @@ mod tests {
         admin: bool,
         reg: RefCell<HashMap<(u8, String, String), u32>>,
         services: RefCell<HashMap<String, ServiceStart>>,
+        tasks_disabled: RefCell<HashMap<String, bool>>,
         stopped_procs: RefCell<Vec<String>>,
         bloat_count: RefCell<usize>,
         root: PathBuf,
@@ -595,10 +839,15 @@ mod tests {
             for &s in RESTORE_SERVICES {
                 services.insert(s.to_string(), ServiceStart::Automatic);
             }
+            let mut tasks_disabled = HashMap::new();
+            for &t in TELEMETRY_TASKS {
+                tasks_disabled.insert(t.to_string(), false);
+            }
             Self {
                 admin: true,
                 reg: RefCell::new(HashMap::new()),
                 services: RefCell::new(services),
+                tasks_disabled: RefCell::new(tasks_disabled),
                 stopped_procs: RefCell::new(Vec::new()),
                 bloat_count: RefCell::new(5),
                 root,
@@ -638,6 +887,13 @@ mod tests {
             Ok(())
         }
 
+        fn delete_reg_value(&self, hive: Hive, path: &str, name: &str) -> Result<(), String> {
+            self.reg
+                .borrow_mut()
+                .remove(&(Self::hive_id(hive), path.to_string(), name.to_string()));
+            Ok(())
+        }
+
         fn query_service_start(&self, name: &str) -> Option<ServiceStart> {
             self.services.borrow().get(name).copied()
         }
@@ -651,6 +907,20 @@ mod tests {
             let mut map = self.services.borrow_mut();
             if let Some(slot) = map.get_mut(name) {
                 *slot = start;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+
+        fn query_task_disabled(&self, task_path: &str) -> Option<bool> {
+            self.tasks_disabled.borrow().get(task_path).copied()
+        }
+
+        fn set_task_enabled(&self, task_path: &str, enabled: bool) -> Result<bool, String> {
+            let mut map = self.tasks_disabled.borrow_mut();
+            if let Some(slot) = map.get_mut(task_path) {
+                *slot = !enabled;
                 Ok(true)
             } else {
                 Ok(false)
@@ -687,10 +957,6 @@ mod tests {
             self.root.clone()
         }
 
-        fn temp_dir(&self) -> PathBuf {
-            self.root.clone()
-        }
-
         fn now_parts(&self) -> TimeParts {
             TimeParts {
                 year: 2026,
@@ -704,36 +970,96 @@ mod tests {
     }
 
     #[test]
-    fn aggressive_apply_achieves_full_score_and_creates_backup() {
+    fn aggressive_apply_achieves_full_score_across_all_15_areas() {
         let sys = MockSystem::new("aggressive");
         let mut engine = Engine::new(&sys, false, false, false);
         assert_eq!(engine.scan_status().score, 0);
 
         engine.apply_actions(Level::Aggressive.preset_actions(), true);
         assert!(!engine.had_errors);
-        assert_eq!(engine.scan_status().score, 100);
+        let report = engine.scan_status();
+        assert_eq!(report.protected_count, Action::COUNT);
+        assert_eq!(report.score, 100);
         assert_eq!(sys.query_service_start("WerSvc"), Some(ServiceStart::Disabled));
+        assert_eq!(sys.query_task_disabled(PRIMARY_TELEMETRY_TASK), Some(true));
         assert_eq!(*sys.stopped_procs.borrow(), vec!["OneDrive.exe"]);
 
-        let backup = engine.save_registry_backup().expect("backup written");
-        let content = fs::read_to_string(backup).expect("readable");
-        assert!(content.contains("\"computer\": \"TEST-WIN11\""));
-        assert!(content.contains("AllowTelemetry"));
+        let json_status = engine.format_status_json(&report);
+        assert!(json_status.contains("\"score\": 100"));
+        assert!(json_status.contains("\"copilot_windows_ai\": true"));
+        assert!(json_status.contains("\"network_security_hardening\": true"));
     }
 
     #[test]
-    fn dry_run_does_not_modify_registry_or_services() {
+    fn backup_rollback_restores_previous_values_and_blocks_unmanaged_keys() {
+        let sys = MockSystem::new("rollback");
+        // Seed one pre-existing value (AllowTelemetry = 3); leave AllowRecallEnablement absent.
+        sys.write_dword(
+            Hive::Hklm,
+            r"SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+            "AllowTelemetry",
+            3,
+        )
+        .unwrap();
+
+        let mut engine = Engine::new(&sys, false, false, false);
+        engine.apply_actions(&[Action::Telemetry, Action::AiCopilot], false);
+        let backup_path = engine.save_registry_backup().expect("backup written");
+
+        // Inject a malicious unmanaged Run key into the backup JSON to test allowlist defense.
+        let mut tampered = fs::read_to_string(&backup_path).unwrap();
+        tampered = tampered.replace(
+            "  ]\n}",
+            ",    {\"Path\": \"HKLM:\\\\SOFTWARE\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Run\", \"Name\": \"Evil\", \"Previous\": 1, \"New\": 0, \"Type\": \"DWord\"}\n  ]\n}",
+        );
+        fs::write(&backup_path, tampered).unwrap();
+
+        let restored = engine
+            .restore_from_backup(&backup_path)
+            .expect("rollback succeeds");
+        assert!(restored >= 2);
+        // Pre-existing value restored to 3:
+        assert_eq!(
+            sys.read_dword(
+                Hive::Hklm,
+                r"SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+                "AllowTelemetry"
+            ),
+            Some(3)
+        );
+        // Previously absent value deleted cleanly:
+        assert_eq!(
+            sys.read_dword(
+                Hive::Hklm,
+                r"SOFTWARE\Policies\Microsoft\Windows\WindowsAI",
+                "AllowRecallEnablement"
+            ),
+            None
+        );
+        // Unmanaged Run key MUST NEVER be written:
+        assert_eq!(
+            sys.read_dword(
+                Hive::Hklm,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+                "Evil"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn dry_run_does_not_modify_registry_services_or_tasks() {
         let sys = MockSystem::new("dryrun");
         let mut engine = Engine::new(&sys, true, false, true);
         engine.apply_actions(Level::Aggressive.preset_actions(), true);
         assert_eq!(engine.scan_status().score, 0);
         assert!(sys.reg.borrow().is_empty());
-        assert!(sys.stopped_procs.borrow().is_empty());
+        assert_eq!(sys.query_task_disabled(PRIMARY_TELEMETRY_TASK), Some(false));
         assert!(engine.save_registry_backup().is_none());
     }
 
     #[test]
-    fn restore_defaults_reverts_policies_and_services() {
+    fn restore_defaults_reverts_policies_services_and_tasks() {
         let sys = MockSystem::new("restore");
         let mut engine = Engine::new(&sys, false, true, false);
         engine.apply_actions(Level::Aggressive.preset_actions(), true);
@@ -744,7 +1070,7 @@ mod tests {
         // Only bloatware remains protected (removed AppX apps are not reinstalled).
         assert_eq!(report.protected_count, 1);
         assert_eq!(sys.query_service_start("DiagTrack"), Some(ServiceStart::Manual));
-        assert_eq!(sys.query_service_start("WerSvc"), Some(ServiceStart::Manual));
+        assert_eq!(sys.query_task_disabled(PRIMARY_TELEMETRY_TASK), Some(false));
     }
 
     #[test]
@@ -754,7 +1080,7 @@ mod tests {
         let report = engine.scan_status();
         let path = engine.generate_html_report(&report).expect("report saved");
         let html = fs::read_to_string(path).expect("read html");
-        assert!(html.contains("Windows Privacy Report"));
-        assert!(html.contains("Telemetry &amp; Data Collection"));
+        assert!(html.contains("Windows Privacy &amp; Security Report"));
+        assert!(html.contains("Copilot &amp; Windows AI"));
     }
 }

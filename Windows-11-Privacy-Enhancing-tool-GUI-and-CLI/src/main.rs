@@ -13,10 +13,10 @@ use std::process::ExitCode;
 use crate::cli::{help_text, parse_args};
 use crate::engine::Engine;
 use crate::policies::{Level, APP_NAME, APP_VERSION};
-use crate::sys::{attach_parent_console_if_needed, harden_process_dll_search, LogLevel, SystemBackend};
+use crate::sys::{attach_parent_console_if_needed, harden_process_security, LogLevel, SystemBackend};
 
 fn main() -> ExitCode {
-    harden_process_dll_search();
+    harden_process_security();
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.is_empty() {
@@ -96,16 +96,28 @@ fn run_cli_with_backend<B: SystemBackend>(backend: &B, opts: &cli::CliOptions) -
         return ExitCode::SUCCESS;
     }
 
+    let backup_path = opts
+        .restore_backup
+        .clone()
+        .or_else(|| opts.restore_backup_name.as_ref().map(|n| engine.backup_dir().join(n)));
+
     let has_mutating_op = opts.all
         || opts.conservative
         || opts.recommended
         || opts.aggressive
         || opts.restore
+        || backup_path.is_some()
         || !opts.actions.is_empty();
 
     if opts.status && !has_mutating_op {
         let report = engine.scan_status();
-        print!("{}", engine.format_status_cli(&report));
+        let text = if opts.json {
+            engine.format_status_json(&report)
+        } else {
+            engine.format_status_cli(&report)
+        };
+        print!("{text}");
+        engine.write_output_block(&text);
         return ExitCode::SUCCESS;
     }
 
@@ -139,7 +151,12 @@ fn run_cli_with_backend<B: SystemBackend>(backend: &B, opts: &cli::CliOptions) -
         );
     }
 
-    if opts.restore {
+    if let Some(path) = backup_path {
+        if let Err(err) = engine.restore_from_backup(&path) {
+            engine.log(LogLevel::Error, &format!("Rollback failed: {err}"));
+            return ExitCode::from(1);
+        }
+    } else if opts.restore {
         engine.restore_defaults();
     } else if opts.all || opts.aggressive {
         engine.log(LogLevel::Info, "Applying aggressive/full privacy hardening...");
@@ -162,7 +179,11 @@ fn run_cli_with_backend<B: SystemBackend>(backend: &B, opts: &cli::CliOptions) -
 
     if opts.status {
         let report = engine.scan_status();
-        let text = engine.format_status_cli(&report);
+        let text = if opts.json {
+            engine.format_status_json(&report)
+        } else {
+            engine.format_status_cli(&report)
+        };
         print!("{text}");
         engine.write_output_block(&text);
     }

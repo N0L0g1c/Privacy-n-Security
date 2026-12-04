@@ -1,5 +1,5 @@
 pub const APP_NAME: &str = "Windows Privacy Guard";
-pub const APP_VERSION: &str = "2.0.0";
+pub const APP_VERSION: &str = "2.1.0";
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Hive {
@@ -12,6 +12,16 @@ impl Hive {
         match self {
             Hive::Hklm => "HKLM:\\",
             Hive::Hkcu => "HKCU:\\",
+        }
+    }
+
+    pub fn parse_prefixed(full: &str) -> Option<(Hive, &str)> {
+        if let Some(rest) = full.strip_prefix("HKLM:\\") {
+            Some((Hive::Hklm, rest))
+        } else if let Some(rest) = full.strip_prefix("HKCU:\\") {
+            Some((Hive::Hkcu, rest))
+        } else {
+            None
         }
     }
 }
@@ -46,8 +56,12 @@ pub enum Action {
     Telemetry,
     Tracking,
     Advertising,
+    AiCopilot,
+    Edge,
     Cortana,
     Location,
+    ScheduledTasks,
+    NetworkSecurity,
     Bloatware,
     Services,
     WindowsUpdate,
@@ -57,12 +71,18 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 11] = [
+    pub const COUNT: usize = 15;
+
+    pub const ALL: [Action; Self::COUNT] = [
         Action::Telemetry,
         Action::Tracking,
         Action::Advertising,
+        Action::AiCopilot,
+        Action::Edge,
         Action::Cortana,
         Action::Location,
+        Action::ScheduledTasks,
+        Action::NetworkSecurity,
         Action::Bloatware,
         Action::Services,
         Action::WindowsUpdate,
@@ -76,14 +96,18 @@ impl Action {
             Action::Telemetry => 0,
             Action::Tracking => 1,
             Action::Advertising => 2,
-            Action::Cortana => 3,
-            Action::Location => 4,
-            Action::Bloatware => 5,
-            Action::Services => 6,
-            Action::WindowsUpdate => 7,
-            Action::OneDrive => 8,
-            Action::WindowsHello => 9,
-            Action::Feedback => 10,
+            Action::AiCopilot => 3,
+            Action::Edge => 4,
+            Action::Cortana => 5,
+            Action::Location => 6,
+            Action::ScheduledTasks => 7,
+            Action::NetworkSecurity => 8,
+            Action::Bloatware => 9,
+            Action::Services => 10,
+            Action::WindowsUpdate => 11,
+            Action::OneDrive => 12,
+            Action::WindowsHello => 13,
+            Action::Feedback => 14,
         }
     }
 
@@ -92,8 +116,12 @@ impl Action {
             Action::Telemetry => "Telemetry & Data Collection",
             Action::Tracking => "Tracking & Monitoring",
             Action::Advertising => "Advertising & Personalization",
+            Action::AiCopilot => "Copilot & Windows AI",
+            Action::Edge => "Edge & Browser Telemetry",
             Action::Cortana => "Cortana & Voice Data",
             Action::Location => "Location Services",
+            Action::ScheduledTasks => "Telemetry Scheduled Tasks",
+            Action::NetworkSecurity => "Network & Security Hardening",
             Action::Bloatware => "Microsoft Bloatware",
             Action::Services => "Microsoft Services",
             Action::WindowsUpdate => "Windows Update Telemetry",
@@ -106,11 +134,15 @@ impl Action {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub const fn description(self) -> &'static str {
         match self {
-            Action::Telemetry => "Limit telemetry, CEIP, and tailored experiences",
-            Action::Tracking => "Disable activity history and web search tracking",
-            Action::Advertising => "Disable advertising ID and consumer suggestions",
+            Action::Telemetry => "Limit telemetry, CEIP, dumps, handwriting & WER sharing",
+            Action::Tracking => "Disable activity feed, clipboard sync, typing & search tracking",
+            Action::Advertising => "Disable ad ID, Spotlight, suggested apps & Explorer ads",
+            Action::AiCopilot => "Disable Windows Recall, Copilot, Click to Do & Bing search",
+            Action::Edge => "Disable Edge telemetry, sidebar, shopping & enable Strict tracking block",
             Action::Cortana => "Disable Cortana / assistant search policies",
             Action::Location => "Disable location services policies",
+            Action::ScheduledTasks => "Disable Compatibility Appraiser, CEIP & diagnostic tasks",
+            Action::NetworkSecurity => "Disable LLMNR, mDNS, WPAD, AutoRun, P2P updates; enable Defender PUA",
             Action::Bloatware => "Remove common Microsoft consumer AppX apps",
             Action::Services => "Disable DiagTrack and Xbox telemetry services",
             Action::WindowsUpdate => "Limit driver/metadata network pulls (updates stay on)",
@@ -126,8 +158,12 @@ impl Action {
             Action::Telemetry => "--telemetry",
             Action::Tracking => "--tracking",
             Action::Advertising => "--advertising",
+            Action::AiCopilot => "--ai-copilot",
+            Action::Edge => "--edge",
             Action::Cortana => "--cortana",
             Action::Location => "--location",
+            Action::ScheduledTasks => "--tasks",
+            Action::NetworkSecurity => "--network-security",
             Action::Bloatware => "--bloatware",
             Action::Services => "--services",
             Action::WindowsUpdate => "--windows-update",
@@ -142,8 +178,12 @@ impl Action {
             Action::Telemetry => "telemetry_data_collection",
             Action::Tracking => "tracking_monitoring",
             Action::Advertising => "advertising_personalization",
+            Action::AiCopilot => "copilot_windows_ai",
+            Action::Edge => "edge_browser_telemetry",
             Action::Cortana => "cortana_voice_data",
             Action::Location => "location_services",
+            Action::ScheduledTasks => "telemetry_scheduled_tasks",
+            Action::NetworkSecurity => "network_security_hardening",
             Action::Bloatware => "microsoft_bloatware",
             Action::Services => "microsoft_services",
             Action::WindowsUpdate => "windows_update_telemetry",
@@ -158,8 +198,12 @@ impl Action {
             Action::Telemetry => TELEMETRY_RULES,
             Action::Tracking => TRACKING_RULES,
             Action::Advertising => ADVERTISING_RULES,
+            Action::AiCopilot => AI_COPILOT_RULES,
+            Action::Edge => EDGE_RULES,
             Action::Cortana => CORTANA_RULES,
             Action::Location => LOCATION_RULES,
+            Action::ScheduledTasks => &[],
+            Action::NetworkSecurity => NETWORK_SECURITY_RULES,
             Action::Bloatware => &[],
             Action::Services => &[],
             Action::WindowsUpdate => WINDOWS_UPDATE_RULES,
@@ -203,6 +247,7 @@ impl Level {
             Level::Conservative => &[
                 Action::Telemetry,
                 Action::Advertising,
+                Action::AiCopilot,
                 Action::Location,
                 Action::Feedback,
             ],
@@ -210,7 +255,11 @@ impl Level {
                 Action::Telemetry,
                 Action::Tracking,
                 Action::Advertising,
+                Action::AiCopilot,
+                Action::Edge,
                 Action::Location,
+                Action::ScheduledTasks,
+                Action::NetworkSecurity,
                 Action::Services,
                 Action::Feedback,
             ],
@@ -218,6 +267,29 @@ impl Level {
             Level::Custom => &[],
         }
     }
+}
+
+/// Allowlist gate so registry backup rollback can never modify unmanaged keys.
+pub fn is_managed_reg_entry(hive: Hive, path: &str, name: &str) -> bool {
+    for action in Action::ALL {
+        for rule in action.reg_rules() {
+            if rule.hive == hive
+                && rule.path.eq_ignore_ascii_case(path)
+                && rule.name.eq_ignore_ascii_case(name)
+            {
+                return true;
+            }
+        }
+    }
+    for rule in RESTORE_RULES {
+        if rule.hive == hive
+            && rule.path.eq_ignore_ascii_case(path)
+            && rule.name.eq_ignore_ascii_case(name)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub const TELEMETRY_RULES: &[RegRule] = &[
@@ -253,8 +325,32 @@ pub const TELEMETRY_RULES: &[RegRule] = &[
     },
     RegRule {
         hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+        name: "LimitDiagnosticLogCollection",
+        value: 1,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+        name: "LimitDumpCollection",
+        value: 1,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+        name: "DisableOneSettingsDownloads",
+        value: 1,
+    },
+    RegRule {
+        hive: Hive::Hklm,
         path: r"SOFTWARE\Microsoft\Windows\Windows Error Reporting",
         name: "Disabled",
+        value: 1,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Microsoft\Windows\Windows Error Reporting",
+        name: "DoNotSendAdditionalData",
         value: 1,
     },
     RegRule {
@@ -262,6 +358,18 @@ pub const TELEMETRY_RULES: &[RegRule] = &[
         path: r"SOFTWARE\Microsoft\SQMClient\Windows",
         name: "CEIPEnable",
         value: 0,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\TabletPC",
+        name: "PreventHandwritingDataSharing",
+        value: 1,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\TabletPC",
+        name: "PreventHandwritingErrorReports",
+        value: 1,
     },
     RegRule {
         hive: Hive::Hkcu,
@@ -292,6 +400,18 @@ pub const TRACKING_RULES: &[RegRule] = &[
     },
     RegRule {
         hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\System",
+        name: "AllowClipboardHistory",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\System",
+        name: "AllowCrossDeviceClipboard",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hklm,
         path: r"SOFTWARE\Policies\Microsoft\Windows\Windows Search",
         name: "AllowSearchToUseLocation",
         value: 0,
@@ -316,8 +436,32 @@ pub const TRACKING_RULES: &[RegRule] = &[
     },
     RegRule {
         hive: Hive::Hkcu,
+        path: r"Software\Microsoft\InputPersonalization",
+        name: "RestrictImplicitInkCollection",
+        value: 1,
+    },
+    RegRule {
+        hive: Hive::Hkcu,
+        path: r"Software\Microsoft\InputPersonalization",
+        name: "RestrictImplicitTextCollection",
+        value: 1,
+    },
+    RegRule {
+        hive: Hive::Hkcu,
+        path: r"Software\Microsoft\Input\TIPC",
+        name: "Enabled",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hkcu,
         path: r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
         name: "Start_TrackProgs",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hkcu,
+        path: r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+        name: "Start_TrackDocs",
         value: 0,
     },
 ];
@@ -354,6 +498,30 @@ pub const ADVERTISING_RULES: &[RegRule] = &[
         value: 1,
     },
     RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\CloudContent",
+        name: "DisableSoftLanding",
+        value: 1,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\CloudContent",
+        name: "DisableWindowsSpotlightFeatures",
+        value: 1,
+    },
+    RegRule {
+        hive: Hive::Hkcu,
+        path: r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
+        name: "SilentInstalledAppsEnabled",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hkcu,
+        path: r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
+        name: "SubscribedContent-310093Enabled",
+        value: 0,
+    },
+    RegRule {
         hive: Hive::Hkcu,
         path: r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
         name: "SubscribedContent-338388Enabled",
@@ -368,8 +536,146 @@ pub const ADVERTISING_RULES: &[RegRule] = &[
     RegRule {
         hive: Hive::Hkcu,
         path: r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
+        name: "SubscribedContent-338393Enabled",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hkcu,
+        path: r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
+        name: "SubscribedContent-353694Enabled",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hkcu,
+        path: r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
+        name: "SubscribedContent-353696Enabled",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hkcu,
+        path: r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager",
         name: "SystemPaneSuggestionsEnabled",
         value: 0,
+    },
+    RegRule {
+        hive: Hive::Hkcu,
+        path: r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+        name: "ShowSyncProviderNotifications",
+        value: 0,
+    },
+];
+
+pub const AI_COPILOT_RULES: &[RegRule] = &[
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\WindowsAI",
+        name: "AllowRecallEnablement",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\WindowsAI",
+        name: "DisableAIDataAnalysis",
+        value: 1,
+    },
+    RegRule {
+        hive: Hive::Hkcu,
+        path: r"Software\Policies\Microsoft\Windows\WindowsAI",
+        name: "DisableAIDataAnalysis",
+        value: 1,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\WindowsAI",
+        name: "DisableClickToDo",
+        value: 1,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot",
+        name: "TurnOffWindowsCopilot",
+        value: 1,
+    },
+    RegRule {
+        hive: Hive::Hkcu,
+        path: r"Software\Policies\Microsoft\Windows\WindowsCopilot",
+        name: "TurnOffWindowsCopilot",
+        value: 1,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\Windows Search",
+        name: "EnableDynamicContentInWSB",
+        value: 0,
+    },
+];
+
+pub const EDGE_RULES: &[RegRule] = &[
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Edge",
+        name: "DiagnosticData",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Edge",
+        name: "PersonalizationReportingEnabled",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Edge",
+        name: "HubsSidebarEnabled",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Edge",
+        name: "UserFeedbackAllowed",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Edge",
+        name: "ShowRecommendationsEnabled",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Edge",
+        name: "SpotlightExperiencesAndRecommendationsEnabled",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Edge",
+        name: "EdgeShoppingAssistantEnabled",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Edge",
+        name: "TyposquattingCheckerEnabled",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Edge",
+        name: "SearchSuggestEnabled",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Edge",
+        name: "ConfigureDoNotTrack",
+        value: 1,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Edge",
+        name: "TrackingPrevention",
+        value: 3,
     },
 ];
 
@@ -418,6 +724,77 @@ pub const LOCATION_RULES: &[RegRule] = &[
         path: r"SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors",
         name: "DisableWindowsLocationProvider",
         value: 1,
+    },
+];
+
+pub const NETWORK_SECURITY_RULES: &[RegRule] = &[
+    // Block LLMNR multicast name resolution (prevents local-network Responder credential capture).
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient",
+        name: "EnableMulticast",
+        value: 0,
+    },
+    // Reduce local network mDNS broadcasts/fingerprinting.
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters",
+        name: "EnableMDNS",
+        value: 0,
+    },
+    // Disable automatic WPAD proxy discovery (prevents rogue proxy MITM on untrusted Wi-Fi).
+    RegRule {
+        hive: Hive::Hkcu,
+        path: r"Software\Microsoft\Windows\CurrentVersion\Internet Settings\Wpad",
+        name: "WpadOverride",
+        value: 1,
+    },
+    // Enable Windows Defender Potentially Unwanted Application (adware/spyware) blocking.
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows Defender",
+        name: "PUAProtection",
+        value: 1,
+    },
+    // Disable Remote Assistance invitations.
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SYSTEM\CurrentControlSet\Control\Remote Assistance",
+        name: "fAllowToGetHelp",
+        value: 0,
+    },
+    // Disable AutoRun on all drive types (0xFF = 255).
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer",
+        name: "NoDriveTypeAutoRun",
+        value: 255,
+    },
+    // Disable Windows Update Delivery Optimization peer-to-peer sharing (HTTP-only from Microsoft).
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization",
+        name: "DODownloadMode",
+        value: 0,
+    },
+    // Disable Wi-Fi Sense / Hotspot Reporting.
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Microsoft\WcmSvc\wifinetworkmanager\config",
+        name: "AutoConnectAllowedOEM",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Microsoft\PolicyManager\default\WiFi\AllowWiFiHotSpotReporting",
+        name: "value",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Microsoft\PolicyManager\default\WiFi\AllowAutoConnectToWiFiSenseHotspots",
+        name: "value",
+        value: 0,
     },
 ];
 
@@ -508,6 +885,24 @@ pub const RESTORE_RULES: &[RegRule] = &[
     },
     RegRule {
         hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+        name: "LimitDiagnosticLogCollection",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+        name: "LimitDumpCollection",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\DataCollection",
+        name: "DisableOneSettingsDownloads",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hklm,
         path: r"SOFTWARE\Policies\Microsoft\Windows\AdvertisingInfo",
         name: "DisabledByGroupPolicy",
         value: 0,
@@ -538,6 +933,12 @@ pub const RESTORE_RULES: &[RegRule] = &[
     },
     RegRule {
         hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\Windows Search",
+        name: "EnableDynamicContentInWSB",
+        value: 1,
+    },
+    RegRule {
+        hive: Hive::Hklm,
         path: r"SOFTWARE\Policies\Microsoft\Windows\System",
         name: "EnableActivityFeed",
         value: 1,
@@ -552,6 +953,96 @@ pub const RESTORE_RULES: &[RegRule] = &[
         hive: Hive::Hklm,
         path: r"SOFTWARE\Policies\Microsoft\Windows\System",
         name: "UploadUserActivities",
+        value: 1,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\System",
+        name: "AllowClipboardHistory",
+        value: 1,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\System",
+        name: "AllowCrossDeviceClipboard",
+        value: 1,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\WindowsAI",
+        name: "AllowRecallEnablement",
+        value: 1,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\WindowsAI",
+        name: "DisableAIDataAnalysis",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hkcu,
+        path: r"Software\Policies\Microsoft\Windows\WindowsAI",
+        name: "DisableAIDataAnalysis",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\WindowsAI",
+        name: "DisableClickToDo",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot",
+        name: "TurnOffWindowsCopilot",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hkcu,
+        path: r"Software\Policies\Microsoft\Windows\WindowsCopilot",
+        name: "TurnOffWindowsCopilot",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Edge",
+        name: "DiagnosticData",
+        value: 1,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Edge",
+        name: "HubsSidebarEnabled",
+        value: 1,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Edge",
+        name: "TrackingPrevention",
+        value: 2,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient",
+        name: "EnableMulticast",
+        value: 1,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters",
+        name: "EnableMDNS",
+        value: 1,
+    },
+    RegRule {
+        hive: Hive::Hkcu,
+        path: r"Software\Microsoft\Windows\CurrentVersion\Internet Settings\Wpad",
+        name: "WpadOverride",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization",
+        name: "DODownloadMode",
         value: 1,
     },
     RegRule {
@@ -586,6 +1077,12 @@ pub const RESTORE_RULES: &[RegRule] = &[
     },
     RegRule {
         hive: Hive::Hklm,
+        path: r"SOFTWARE\Policies\Microsoft\Windows\CloudContent",
+        name: "DisableWindowsSpotlightFeatures",
+        value: 0,
+    },
+    RegRule {
+        hive: Hive::Hklm,
         path: r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate",
         name: "ExcludeWUDriversInQualityUpdate",
         value: 0,
@@ -613,6 +1110,25 @@ pub const RESTORE_SERVICES: &[&str] = &[
     "XblGameSave",
     "XboxGipSvc",
     "XboxNetApiSvc",
+];
+
+pub const PRIMARY_TELEMETRY_TASK: &str =
+    r"\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser";
+
+pub const TELEMETRY_TASKS: &[&str] = &[
+    r"\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser",
+    r"\Microsoft\Windows\Application Experience\ProgramDataUpdater",
+    r"\Microsoft\Windows\Application Experience\StartupAppTask",
+    r"\Microsoft\Windows\Application Experience\PcaPatchDbTask",
+    r"\Microsoft\Windows\Customer Experience Improvement Program\Consolidator",
+    r"\Microsoft\Windows\Customer Experience Improvement Program\UsbCeip",
+    r"\Microsoft\Windows\Autochk\Proxy",
+    r"\Microsoft\Windows\DiskDiagnostic\Microsoft-Windows-DiskDiagnosticDataCollector",
+    r"\Microsoft\Windows\Feedback\Siuf\DmClient",
+    r"\Microsoft\Windows\Feedback\Siuf\DmClientOnScenarioDownload",
+    r"\Microsoft\Windows\Maps\MapsToastTask",
+    r"\Microsoft\Windows\Maps\MapsUpdateTask",
+    r"\Microsoft\Windows\PI\Sqm-Tasks",
 ];
 
 // Consumer AppX targets only (excludes Camera, Sticky Notes, and system stubs).

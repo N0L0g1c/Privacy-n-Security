@@ -1,9 +1,9 @@
 [package]
 name = "windows-privacy-guard"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 license = "MIT"
-description = "Portable Windows 10/11 privacy hardening tool (native GUI + CLI)"
+description = "Portable Windows 10/11 privacy & security hardening tool (native GUI + CLI)"
 
 [[bin]]
 name = "windows-privacy-guard"

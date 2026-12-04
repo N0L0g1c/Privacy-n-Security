@@ -65,6 +65,7 @@ pub trait SystemBackend {
     fn is_admin(&self) -> bool;
     fn read_dword(&self, hive: Hive, path: &str, name: &str) -> Option<u32>;
     fn write_dword(&self, hive: Hive, path: &str, name: &str, value: u32) -> Result<(), String>;
+    fn delete_reg_value(&self, hive: Hive, path: &str, name: &str) -> Result<(), String>;
     fn query_service_start(&self, name: &str) -> Option<ServiceStart>;
     fn set_service_state(
         &self,
@@ -72,6 +73,8 @@ pub trait SystemBackend {
         start: ServiceStart,
         stop: bool,
     ) -> Result<bool, String>;
+    fn query_task_disabled(&self, task_path: &str) -> Option<bool>;
+    fn set_task_enabled(&self, task_path: &str, enabled: bool) -> Result<bool, String>;
     fn stop_process_by_name(&self, exe_name: &str) -> Result<usize, String>;
     fn count_installed_bloat(&self) -> Result<usize, String>;
     fn remove_bloatware(
@@ -81,7 +84,6 @@ pub trait SystemBackend {
     ) -> Result<usize, String>;
     fn computer_name(&self) -> String;
     fn home_dir(&self) -> PathBuf;
-    fn temp_dir(&self) -> PathBuf;
     fn now_parts(&self) -> TimeParts;
 }
 
@@ -115,15 +117,14 @@ pub fn encode_base64_utf16le(script: &str) -> String {
 }
 
 #[cfg(not(windows))]
-pub fn harden_process_dll_search() {}
+pub fn harden_process_security() {}
 
 #[cfg(not(windows))]
 pub fn attach_parent_console_if_needed() {}
 
 #[cfg(windows)]
 pub use win_impl::{
-    attach_parent_console_if_needed, harden_process_dll_search, run_self_elevated, to_wide,
-    WinSystem,
+    attach_parent_console_if_needed, harden_process_security, run_self_elevated, to_wide, WinSystem,
 };
 
 #[cfg(windows)]
@@ -139,8 +140,8 @@ mod win_impl {
     use std::ptr::{null, null_mut};
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_CANCELLED, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SUCCESS,
-        HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, GetLastError, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND,
+        ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::Cryptography::{
         BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
@@ -162,8 +163,8 @@ mod win_impl {
         LOAD_LIBRARY_SEARCH_SYSTEM32,
     };
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
-        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_CREATE_SUB_KEY, KEY_READ, KEY_SET_VALUE,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_CREATE_SUB_KEY, KEY_READ, KEY_SET_VALUE,
         KEY_WOW64_64KEY, REG_DWORD, REG_OPTION_NON_VOLATILE, RRF_RT_REG_DWORD,
     };
     use windows_sys::Win32::System::Services::{
@@ -175,8 +176,9 @@ mod win_impl {
     };
     use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemDirectoryW};
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken, TerminateProcess,
-        WaitForSingleObject, CREATE_NO_WINDOW, INFINITE, PROCESS_TERMINATE,
+        GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
+        ProcessImageLoadPolicy, SetProcessMitigationPolicy, TerminateProcess, WaitForSingleObject,
+        CREATE_NO_WINDOW, INFINITE, PROCESS_TERMINATE,
     };
     use windows_sys::Win32::UI::Shell::{
         ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
@@ -187,11 +189,19 @@ mod win_impl {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub fn harden_process_dll_search() {
+    pub fn harden_process_security() {
         unsafe {
             SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
             let empty = [0u16];
             SetDllDirectoryW(empty.as_ptr());
+
+            // Block remote (UNC/SMB) DLLs, low-integrity DLLs, and prefer System32 images.
+            let image_load_flags: u32 = 0x1 | 0x2 | 0x4;
+            SetProcessMitigationPolicy(
+                ProcessImageLoadPolicy,
+                &image_load_flags as *const u32 as *const c_void,
+                size_of::<u32>(),
+            );
         }
     }
 
@@ -231,17 +241,24 @@ mod win_impl {
         }
     }
 
-    fn system_powershell_path() -> Result<PathBuf, String> {
+    fn system32_dir() -> Result<PathBuf, String> {
         let mut buf = vec![0u16; 512];
         let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
         if len == 0 || (len as usize) >= buf.len() {
             return Err("Could not resolve System32 directory".to_string());
         }
-        let sys32 = String::from_utf16_lossy(&buf[..len as usize]);
-        Ok(PathBuf::from(sys32)
+        Ok(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+    }
+
+    fn system_powershell_path() -> Result<PathBuf, String> {
+        Ok(system32_dir()?
             .join("WindowsPowerShell")
             .join("v1.0")
             .join("powershell.exe"))
+    }
+
+    fn system_schtasks_path() -> Result<PathBuf, String> {
+        Ok(system32_dir()?.join("schtasks.exe"))
     }
 
     fn current_exe_path() -> Result<String, String> {
@@ -296,7 +313,6 @@ mod win_impl {
         all_args.push("--log-token".to_string());
         all_args.push(token);
 
-        // Args are strictly enum CLI flags and the hex token; reject any whitespace/quote defensively.
         for a in &all_args {
             if a.contains('"') || a.chars().any(char::is_whitespace) {
                 return Err("Refusing to elevate with unsafe argument characters".to_string());
@@ -441,6 +457,34 @@ mod win_impl {
             }
         }
 
+        fn delete_reg_value(&self, hive: Hive, path: &str, name: &str) -> Result<(), String> {
+            let path_w = to_wide(path);
+            let name_w = to_wide(name);
+            unsafe {
+                let mut key: HKEY = null_mut();
+                let status = RegOpenKeyExW(
+                    hive_handle(hive),
+                    path_w.as_ptr(),
+                    0,
+                    KEY_SET_VALUE | KEY_WOW64_64KEY,
+                    &mut key,
+                );
+                if status == ERROR_FILE_NOT_FOUND {
+                    return Ok(());
+                }
+                if status != ERROR_SUCCESS {
+                    return Err(format!("RegOpenKeyExW error {status}"));
+                }
+                let res = RegDeleteValueW(key, name_w.as_ptr());
+                RegCloseKey(key);
+                if res == ERROR_SUCCESS || res == ERROR_FILE_NOT_FOUND {
+                    Ok(())
+                } else {
+                    Err(format!("RegDeleteValueW error {res}"))
+                }
+            }
+        }
+
         fn query_service_start(&self, name: &str) -> Option<ServiceStart> {
             let name_w = to_wide(name);
             unsafe {
@@ -544,6 +588,45 @@ mod win_impl {
                     Some(code) => Err(format!("ChangeServiceConfigW failed ({code})")),
                 }
             }
+        }
+
+        fn query_task_disabled(&self, task_path: &str) -> Option<bool> {
+            let exe = system_schtasks_path().ok()?;
+            let out = Command::new(exe)
+                .args(["/Query", "/TN", task_path, "/FO", "CSV", "/NH"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            Some(text.contains("\"disabled\""))
+        }
+
+        fn set_task_enabled(&self, task_path: &str, enabled: bool) -> Result<bool, String> {
+            let exe = system_schtasks_path()?;
+            let flag = if enabled { "/Enable" } else { "/Disable" };
+            let out = Command::new(exe)
+                .args(["/Change", "/TN", task_path, flag])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("Failed to invoke schtasks.exe: {e}"))?;
+            if out.status.success() {
+                return Ok(true);
+            }
+            let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            // Task missing on this Windows edition/build is non-fatal.
+            if err_txt.to_ascii_lowercase().contains("cannot find")
+                || err_txt.to_ascii_lowercase().contains("does not exist")
+            {
+                return Ok(false);
+            }
+            Err(if err_txt.is_empty() {
+                format!("schtasks exited with {:?}", out.status.code())
+            } else {
+                err_txt
+            })
         }
 
         fn stop_process_by_name(&self, exe_name: &str) -> Result<usize, String> {
@@ -709,10 +792,6 @@ Write-Output "COUNT|$removed""#
                 .unwrap_or_else(|| PathBuf::from("."))
         }
 
-        fn temp_dir(&self) -> PathBuf {
-            std::env::temp_dir()
-        }
-
         fn now_parts(&self) -> TimeParts {
             unsafe {
                 let mut st = zeroed();
@@ -736,7 +815,6 @@ mod tests {
 
     #[test]
     fn encodes_utf16le_base64() {
-        // "hi" in UTF-16LE is [0x68, 0x00, 0x69, 0x00] -> "aABpAA=="
         assert_eq!(encode_base64_utf16le("hi"), "aABpAA==");
     }
 }
