@@ -1,5 +1,5 @@
 pub const APP_NAME: &str = "Windows Privacy Guard";
-pub const APP_VERSION: &str = "2.1.0";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Hive {

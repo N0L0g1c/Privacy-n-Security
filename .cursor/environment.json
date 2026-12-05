@@ -1,0 +1,5 @@
+{
+  "baseInstall": "sudo apt-get update\nsudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64\nrustup target add x86_64-pc-windows-gnu",
+  "install": "set -euo pipefail\nscript=\"\"\nif [ -f .cursor/install.sh ]; then\n  script=.cursor/install.sh\nelse\n  for dir in /agent/repos/*; do\n    if [ -f \"$dir/.cursor/install.sh\" ]; then\n      script=\"$dir/.cursor/install.sh\"\n      break\n    fi\n  done\nfi\nif [ -z \"$script\" ]; then\n  echo \"Win11-Privacy-Hardening install script was not found\" >&2\n  exit 1\nfi\nbash \"$script\"",
+  "start": ""
+}
