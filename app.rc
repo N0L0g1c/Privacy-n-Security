@@ -1,8 +1,8 @@
 1 24 "app.manifest"
 
 1 VERSIONINFO
-FILEVERSION 2,1,2,0
-PRODUCTVERSION 2,1,2,0
+FILEVERSION 2,1,3,0
+PRODUCTVERSION 2,1,3,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -15,12 +15,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Vassbrekke AS\0"
       VALUE "FileDescription", "Windows Privacy Guard (Portable GUI + CLI)\0"
-      VALUE "FileVersion", "2.1.2.0\0"
+      VALUE "FileVersion", "2.1.3.0\0"
       VALUE "InternalName", "windows-privacy-guard\0"
       VALUE "LegalCopyright", "Copyright (c) 2026 Vassbrekke AS (MIT License)\0"
       VALUE "OriginalFilename", "windows-privacy-guard.exe\0"
       VALUE "ProductName", "Windows Privacy Guard\0"
-      VALUE "ProductVersion", "2.1.2\0"
+      VALUE "ProductVersion", "2.1.3\0"
     END
   END
   BLOCK "VarFileInfo"
