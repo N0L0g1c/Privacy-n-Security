@@ -34,6 +34,8 @@ if ($dirty) {
 Invoke-Git fetch origin main --tags --force
 if ($Ci) {
     Invoke-Git checkout -B main origin/main
+    Invoke-Git config user.name "github-actions[bot]"
+    Invoke-Git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 } else {
     $branch = (& git branch --show-current).Trim()
     if ($branch -ne "main") {
@@ -133,10 +135,6 @@ Invoke-Git add -- Cargo.toml Cargo.lock app.rc app.manifest
 $staged = & git diff --cached --name-only
 if ($LASTEXITCODE -ne 0) { throw "git diff failed" }
 if ($staged) {
-    if ($Ci) {
-        Invoke-Git config user.name "github-actions[bot]"
-        Invoke-Git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-    }
     Invoke-Git commit -m "release: v$version [skip ci]"
 }
 
